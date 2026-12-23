@@ -1,0 +1,27 @@
+# Gradle / Android build output
+.gradle/
+**/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE / local config
+*.iml
+.idea/
+local.properties
+.DS_Store
+
+# Signing material — never commit keystores or signing config
+*.keystore
+*.jks
+keystore.properties
+signing.properties
+
+# Built artifacts and local build scratch
+dist/
+build-scratch/
+*.apk
+*.aab
+
+# Caches
+.kotlin/
