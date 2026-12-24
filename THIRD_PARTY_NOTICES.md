@@ -34,11 +34,14 @@ text and translation output are not sent to Google.
   of Android / Unicode ICU.
 - The bundled Simplified→Traditional mapping in `ScriptConverter.kt` is
   original prototype code for this project.
+- Production TODO: OpenCC (Apache-2.0, https://github.com/BYVoid/OpenCC)
+  via a maintained Android build; add its notices here when adopted.
 
 ## Vosk speech recognition (Mandarin hearing, v0.4)
 
 This app uses Vosk for fully on-device Mandarin speech recognition,
-because some phones offer no downloadable zh-TW offline speech pack.
+because the target phone offers no downloadable zh-TW offline speech
+pack.
 
 - Dependency: `com.alphacephei:vosk-android:0.3.75` (Apache License 2.0,
   Alpha Cephei Inc.) — https://alphacephei.com/vosk/

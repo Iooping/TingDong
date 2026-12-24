@@ -36,14 +36,19 @@ and shows Chinese in the Traditional characters people in Taiwan read.
   scrolling to see the translation — with a segmented direction switch,
   copy buttons, recent translations for the current session, example
   sentences to try, and light/dark themes that follow your phone.
-- **Private by design:** no account, no cloud translation fallback, no
-  analytics, and no logging or storing of your text. Recent translations
-  live only in memory for the current session, and Mandarin audio is
-  recognized inside the app and never leaves the phone.
+- **Your account, then offline forever:** create an account once with
+  Google or email/password (Firebase Authentication), then translation,
+  listening, and speaking work fully offline — your session stays signed
+  in on the phone, including in airplane mode. Account profile data
+  (name, email, sign-up and last-active dates) is stored in Firebase so
+  the developer knows his users; your translations and voice never leave
+  the phone, there is no cloud translation fallback, and recent
+  translations live only in memory for the current session. You can
+  delete your account from inside the app.
 
 ## Install
 
-TingDong is currently a **prototype** (v0.5.1), shared as a
+TingDong is currently a **prototype** (v0.7), shared as a
 **debug-signed APK** rather than through the Play Store. It runs on
 Android 8.0 (API 26) and newer; a real phone is recommended because the
 translation models are delivered through Google Play services.
@@ -56,7 +61,9 @@ translation models are delivered through Google Play services.
    **Install**. Play Protect may also show a warning for apps it doesn't
    recognize — that is expected for a debug-signed prototype. Only
    install copies you downloaded from this repository.
-3. Open **TingDong 聽懂** and do the one-time downloads on Wi-Fi:
+3. Open **TingDong 聽懂**, create your account with Google or
+   email/password (needs internet once), then do the one-time downloads
+   on Wi-Fi:
    - **Translation models** — tap **Download models** (about 30 MB per
      language, English and Chinese).
    - **Mandarin listening pack** — tap **Download Mandarin listening
@@ -123,7 +130,11 @@ The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 
 Toolchain: JDK 17, Gradle 8.9, Android Gradle Plugin 8.7.3, Kotlin
 2.0.21, Jetpack Compose (BOM 2024.12.01), compile/target SDK 35,
-min SDK 26, ML Kit Translate 17.0.3, Vosk Android 0.3.75.
+min SDK 26, ML Kit Translate 17.0.3, Vosk Android 0.3.75,
+Firebase Authentication + Firestore (REST), Android Credential Manager
+for Google sign-in. Accounts need a `firebase-config.json` in
+`app/src/main/assets/` — see `firebase-config.json.example`; the real
+config is not part of this repository.
 
 > Note: the shared prototype APK was produced with a local manual build
 > pipeline, which is not part of this repository. This repository

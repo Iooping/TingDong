@@ -89,20 +89,20 @@ import kotlinx.coroutines.launch
 
 // TingDong 聽懂 identity palette. Vars (not vals) so the dark theme can
 // swap the whole set at the start of composition; single-activity app.
-private val Blue = Color(0xFF2563EB)
-private val Amber = Color(0xFFF59E0B)
-private val ListenRed = Color(0xFFDC2626)
-private var DeepBlue = Color(0xFF1E40AF)
-private var WarmBg = Color(0xFFFFF8F0)
-private var WarmCard = Color(0xFFFFF1DE)
-private var SoftBlueCard = Color(0xFFE3EDFF)
-private var CardBg = Color.White
-private var OutputTint = Color(0xFFF4F7FF)
-private var HeaderBg = Color(0xFF1E40AF)
-private var PillBg = Color(0xFF2B4C9B)
-private var Ink = Color(0xFF1F2430)
-private var Muted = Color(0xFF6B7280)
-private var PlaceholderInk = Color(0xFF8A8FA3)
+internal val Blue = Color(0xFF2563EB)
+internal val Amber = Color(0xFFF59E0B)
+internal val ListenRed = Color(0xFFDC2626)
+internal var DeepBlue = Color(0xFF1E40AF)
+internal var WarmBg = Color(0xFFFFF8F0)
+internal var WarmCard = Color(0xFFFFF1DE)
+internal var SoftBlueCard = Color(0xFFE3EDFF)
+internal var CardBg = Color.White
+internal var OutputTint = Color(0xFFF4F7FF)
+internal var HeaderBg = Color(0xFF1E40AF)
+internal var PillBg = Color(0xFF2B4C9B)
+internal var Ink = Color(0xFF1F2430)
+internal var Muted = Color(0xFF6B7280)
+internal var PlaceholderInk = Color(0xFF8A8FA3)
 
 private fun applyPalette(dark: Boolean) {
     if (dark) {
@@ -172,7 +172,7 @@ class MainActivity : ComponentActivity() {
                     }
                 ) {
                     Surface(modifier = Modifier.fillMaxSize(), color = WarmBg) {
-                        TranslatorScreen()
+                        AppRoot()
                     }
                 }
             }
@@ -182,7 +182,7 @@ class MainActivity : ComponentActivity() {
             val fallback = android.widget.TextView(this).apply {
                 text = "TingDong 聽懂 could not start its main screen.\n\n" +
                     "${t.javaClass.simpleName}: ${t.message ?: "unknown error"}\n\n" +
-                    "Please screenshot this and share it with the developer."
+                    "Please screenshot this and send it to Muse."
                 textSize = 18f
                 setPadding(48, 48, 48, 48)
             }
@@ -199,8 +199,78 @@ class MainActivity : ComponentActivity() {
  * demo only: they auto-hide after the first successful translation and
  * stay hidden (persisted), with a tiny footer link to reopen them.
  */
+/**
+ * v0.7 account gate: public build requires an account (Google or
+ * email/password — guest mode removed ). A stored
+ * session goes straight to the offline translator. If Firebase
+ * config is missing/broken, AuthScreen shows a friendly setup/retry
+ * screen — never a crash, never a silent guest entry. The owner
+ * build bypasses auth entirely as "Josh · Owner".
+ */
 @Composable
-private fun TranslatorScreen() {
+private fun AppRoot() {
+    val context = LocalContext.current
+    val prefs = remember {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    // Clear the retired v0.6 guest flag so old installs can't
+    // bypass the account gate.
+    remember {
+        runCatching { prefs.edit().remove("guest_mode").apply() }
+        true
+    }
+    // Defensive startup: any auth/config/Keystore failure shows
+    // the sign-in/retry screen, never crashes at launch.
+    var session by remember {
+        mutableStateOf(runCatching { SessionStore.load(context) }.getOrNull())
+    }
+    var showAccount by remember { mutableStateOf(false) }
+
+    // Best-effort lastActiveAt sync when online; no-op offline.
+    LaunchedEffect(session?.uid) {
+        session?.let { FirebaseAuthClient.touchLastActive(context, it) }
+    }
+
+    val owner = remember {
+        runCatching { OwnerBuild.isOwner(context) }.getOrDefault(false)
+    }
+
+    when {
+        owner && showAccount -> OwnerProfileScreen(
+            onBack = { showAccount = false }
+        )
+        owner -> TranslatorScreen(
+            accountLabel = "Josh · Owner",
+            onAccount = { showAccount = true }
+        )
+        showAccount && session != null -> ProfileScreen(
+            session = session!!,
+            onBack = { showAccount = false },
+            onSignedOut = {
+                session = null
+                showAccount = false
+            }
+        )
+        session == null -> AuthScreen(
+            onSignedIn = { signedIn ->
+                session = signedIn
+                showAccount = false
+            }
+        )
+        else -> TranslatorScreen(
+            accountLabel = session!!.let {
+                it.name.ifBlank { it.email }.substringBefore("@")
+            },
+            onAccount = { showAccount = true }
+        )
+    }
+}
+
+@Composable
+private fun TranslatorScreen(
+    accountLabel: String = "Sign in",
+    onAccount: () -> Unit = {}
+) {
     val context = LocalContext.current
     val prefs = remember {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -686,6 +756,18 @@ private fun TranslatorScreen() {
                     }
                 }
                 Spacer(Modifier.weight(1f))
+                TextButton(
+                    onClick = onAccount,
+                    modifier = Modifier.heightIn(min = 36.dp)
+                ) {
+                    Text(
+                        accountLabel,
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
                 TextButton(
                     onClick = { statusExpanded = !statusExpanded },
                     modifier = Modifier.heightIn(min = 36.dp)

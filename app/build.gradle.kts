@@ -12,8 +12,8 @@ android {
         applicationId = "com.josh.translator"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.5.1-prototype"
+        versionCode = 10
+        versionName = "0.7-prototype"
     }
 
     buildTypes {
@@ -63,13 +63,19 @@ dependencies {
     // (~30 MB per language) and then work offline.
     implementation("com.google.mlkit:translate:17.0.3")
 
-    // App-owned offline Mandarin speech recognition. Some phones offer
-    // no zh-TW offline speech pack, so the app downloads the Vosk
+    // App-owned offline Mandarin speech recognition (v0.4). the target phone
+    // offers no zh-TW offline speech pack, so the app downloads the Vosk
     // small Chinese model once (42 MB, SHA-256 verified) into app-private
     // storage and recognizes Mandarin on-device. English listening keeps
     // using the phone's on-device recognizer.
     implementation("com.alphacephei:vosk-android:0.3.75")
     implementation("net.java.dev.jna:jna:5.18.1@aar")
+
+    // Google sign-in (v0.7): Credential Manager + Google ID token,
+    // exchanged via Firebase Identity Toolkit REST (see Auth.kt).
+    implementation("androidx.credentials:credentials:1.3.0")
+    implementation("androidx.credentials:credentials-play-services-auth:1.3.0")
+    implementation("com.google.android.libraries.identity.googleid:googleid:1.1.1")
 
     testImplementation("junit:junit:4.13.2")
 }
