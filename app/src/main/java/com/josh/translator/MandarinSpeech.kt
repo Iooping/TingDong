@@ -31,7 +31,7 @@ import org.vosk.Recognizer
  * storage and recognizes Mandarin fully on-device with Vosk
  * (Apache-2.0). Audio never leaves the phone.
  *
- * English listening still uses the phone's on-device recognizer and its
+ * English listening still uses the phone's on-device recognizer, whose
  * English (US) offline pack, where installed.
  */
 object MandarinPack {
@@ -243,9 +243,15 @@ fun normalizeMandarinTranscript(raw: String): String {
 /**
  * Offline Mandarin recognizer: AudioRecord (16 kHz mono PCM16) feeding a
  * Vosk recognizer on a background thread. Partial results stream to
- * [onPartial]; Vosk endpointing (silence) or [stop] delivers [onFinal].
- * Transcripts are converted to Traditional characters before delivery.
- * Nothing here throws into the UI.
+ * [onPartial].
+ *
+ * v0.7.3 endpointing: Vosk's own endpoint only finalizes a SEGMENT;
+ * the session keeps listening through brief pauses and accumulates
+ * segments until an obvious stop ([ListeningPolicy.TRAILING_SILENCE_MS]
+ * with no loud frame and no partial change), [stop], or the generous
+ * [ListeningPolicy.MAX_LISTEN_MS] safety cap. Transcripts are
+ * converted to Traditional characters before delivery. Nothing here
+ * throws into the UI.
  */
 class MandarinListener(
     context: Context,
@@ -259,8 +265,13 @@ class MandarinListener(
     var onErrorMessage: ((String) -> Unit)? = null
     var onListeningChanged: ((Boolean) -> Unit)? = null
 
+    /** Live mic level 0f..1f while listening (v0.7.3 meter). */
+    var onLevel: ((Float) -> Unit)? = null
+
     @Volatile private var running = false
     @Volatile private var stopRequested = false
+    @Volatile private var destroyRequested = false
+    @Volatile private var generation = 0
     private var thread: Thread? = null
     private var model: Model? = null
 
@@ -278,9 +289,13 @@ class MandarinListener(
             return false
         }
         stopRequested = false
+        destroyRequested = false
+        val sessionGeneration = ++generation
         running = true
         postListening(true)
-        thread = Thread({ runRecognition() }, "mandarin-listener").apply {
+        thread = Thread(
+            { runRecognition(sessionGeneration) }, "mandarin-listener"
+        ).apply {
             isDaemon = true
             start()
         }
@@ -297,24 +312,30 @@ class MandarinListener(
         stopRequested = true
         // Suppress the final callback by clearing it for this session;
         // the UI reassigns callbacks on each start via its own wiring.
-        val wasRunning = running
-        if (wasRunning) {
-            suppressFinal = true
+        if (running) {
+            suppressGeneration = generation
         }
     }
 
-    @Volatile private var suppressFinal = false
+    @Volatile private var suppressGeneration = -1
 
     fun destroy() {
+        // v0.7.1: never close the Vosk model from the UI thread
+        // while the recognition thread may be inside native code
+        // using it — that is a native use-after-free crash. The
+        // owning thread closes it in its finally block.
+        destroyRequested = true
         cancel()
-        runCatching { model?.close() }
-        model = null
+        if (!running) {
+            runCatching { model?.close() }
+            model = null
+        }
     }
 
-    private fun runRecognition() {
+    private fun runRecognition(sessionGeneration: Int) {
         var recorder: AudioRecord? = null
         var recognizer: Recognizer? = null
-        val segments = mutableListOf<String>()
+        val transcript = TranscriptAccumulator()
         var lastPartial = ""
         try {
             val loadedModel = model ?: Model(MandarinPack.packDir(appContext).absolutePath)
@@ -342,27 +363,47 @@ class MandarinListener(
                 throw IllegalStateException("microphone could not start recording")
             }
 
-            val buffer = ByteArray(4096)
-            val startedAt = System.currentTimeMillis()
-            var endpointed = false
-            while (!stopRequested && !endpointed) {
-                if (System.currentTimeMillis() - startedAt > MAX_LISTEN_MS) break
+            val buffer = ByteArray(4096) // 128 ms of 16 kHz PCM16
+            val tracker = EndpointTracker(System.currentTimeMillis())
+            var lastLevelPostedAt = 0L
+            while (!stopRequested) {
+                val now = System.currentTimeMillis()
+                // Obvious stop / initial silence / safety cap.
+                if (tracker.shouldFinish(now)) break
                 val read = recorder.read(buffer, 0, buffer.size)
                 when {
                     read > 0 -> {
+                        val frameAt = System.currentTimeMillis()
+                        val rms = pcm16Rms(buffer, read)
+                        if (rms >= ListeningPolicy.SPEECH_RMS_THRESHOLD) {
+                            tracker.onSpeechActivity(frameAt)
+                        }
+                        if (frameAt - lastLevelPostedAt >= LEVEL_POST_MS) {
+                            lastLevelPostedAt = frameAt
+                            postLevel(rmsToLevel(rms))
+                        }
                         if (recognizer.acceptWaveForm(buffer, read)) {
+                            // Vosk endpointed a segment after its own
+                            // shorter silence. Accumulate it and KEEP
+                            // listening: only our trailing-silence
+                            // policy (or tap-to-stop / cap) ends the
+                            // session, so mid-sentence pauses and
+                            // long speech are not cut off.
                             val segment = parseText(recognizer.result, "text")
-                            if (segment.isNotBlank()) {
-                                segments.add(segment)
-                                // One utterance per tap: silence endpoint
-                                // after speech finishes the session.
-                                endpointed = true
+                            if (transcript.addSegment(segment)) {
+                                lastPartial = ""
+                                postPartial(displayText(transcript, ""))
                             }
                         } else {
                             val partial = parseText(recognizer.partialResult, "partial")
                             if (partial.isNotBlank() && partial != lastPartial) {
                                 lastPartial = partial
-                                postPartial(joinSegments(segments, partial))
+                                // A growing transcript is speech even
+                                // when the speaker is quiet.
+                                tracker.onSpeechActivity(
+                                    System.currentTimeMillis()
+                                )
+                                postPartial(displayText(transcript, partial))
                             }
                         }
                     }
@@ -375,10 +416,15 @@ class MandarinListener(
             }
 
             val tail = parseText(recognizer.finalResult, "text")
-            if (tail.isNotBlank()) segments.add(tail)
-            val heard = normalizeMandarinTranscript(segments.joinToString(" "))
+            val tailAdded = transcript.addSegment(tail)
+            // Manual stop mid-utterance: if Vosk returned no final
+            // tail, keep the live partial as the last segment.
+            if (!tailAdded && tail.isBlank() && lastPartial.isNotBlank()) {
+                transcript.addSegment(lastPartial)
+            }
+            val heard = normalizeMandarinTranscript(transcript.joined())
             when {
-                suppressFinal -> Unit
+                suppressGeneration == sessionGeneration -> Unit
                 heard.isBlank() -> postError(
                     "I didn't catch that. Tap the mic and try again, " +
                         "a bit closer to the phone."
@@ -386,26 +432,35 @@ class MandarinListener(
                 else -> postFinal(scriptConverter.toTraditional(heard))
             }
         } catch (t: Throwable) {
-            if (!suppressFinal) {
+            if (suppressGeneration != sessionGeneration) {
                 postError(
                     "Mandarin listening failed (${t.message ?: t.javaClass.simpleName}). " +
                         "Check the microphone permission and try again, or type instead."
                 )
             }
         } finally {
-            suppressFinal = false
             runCatching { recorder?.stop() }
             runCatching { recorder?.release() }
             runCatching { recognizer?.close() }
+            if (destroyRequested) {
+                runCatching { model?.close() }
+                model = null
+            }
             running = false
+            postLevel(0f)
             postListening(false)
         }
     }
 
-    private fun joinSegments(segments: List<String>, partial: String): String =
-        scriptConverter.toTraditional(
-            normalizeMandarinTranscript((segments + partial).joinToString(" "))
-        )
+    private fun displayText(
+        transcript: TranscriptAccumulator,
+        partial: String
+    ): String = scriptConverter.toTraditional(
+        normalizeMandarinTranscript(transcript.withPartial(partial))
+    )
+
+    private fun postLevel(level: Float) =
+        mainHandler.post { onLevel?.invoke(level) }
 
     private fun parseText(json: String?, key: String): String =
         runCatching { JSONObject(json ?: "{}").optString(key, "") }
@@ -425,6 +480,8 @@ class MandarinListener(
 
     private companion object {
         const val SAMPLE_RATE = 16_000
-        const val MAX_LISTEN_MS = 20_000L
+
+        /** Mic-level UI updates, throttled. */
+        const val LEVEL_POST_MS = 150L
     }
 }

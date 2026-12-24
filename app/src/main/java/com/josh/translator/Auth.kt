@@ -101,7 +101,7 @@ object FirebaseConfig {
 }
 
 /**
- * Owner build flag (Josh only): the private owner APK carries
+ * Owner build flag: a private owner APK can carry
  * assets/owner-build.json and opens straight into the translator
  * as "Josh · Owner" — no sign-up/sign-in, no credentials. The
  * public build never contains this asset (build guard enforces).
@@ -350,8 +350,8 @@ object FirebaseAuthClient {
         val connection = URL(url).openConnection() as HttpURLConnection
         try {
             connection.requestMethod = "POST"
-            connection.connectTimeout = 15_000
-            connection.readTimeout = 15_000
+            connection.connectTimeout = 10_000
+            connection.readTimeout = 10_000
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/json")
             if (bearer != null) {
@@ -372,8 +372,8 @@ object FirebaseAuthClient {
         val connection = URL(url).openConnection() as HttpURLConnection
         try {
             connection.requestMethod = method
-            connection.connectTimeout = 15_000
-            connection.readTimeout = 15_000
+            connection.connectTimeout = 10_000
+            connection.readTimeout = 10_000
             if (bearer != null) {
                 connection.setRequestProperty("Authorization", "Bearer $bearer")
             }
@@ -528,8 +528,8 @@ object FirebaseAuthClient {
                 .openConnection() as HttpURLConnection
             try {
                 connection.requestMethod = "POST"
-                connection.connectTimeout = 15_000
-                connection.readTimeout = 15_000
+                connection.connectTimeout = 10_000
+                connection.readTimeout = 10_000
                 connection.doOutput = true
                 connection.setRequestProperty(
                     "Content-Type", "application/x-www-form-urlencoded"
@@ -552,15 +552,33 @@ object FirebaseAuthClient {
             }
         }
 
-    /** Best-effort lastActiveAt sync; silently no-ops offline. */
+    @Volatile private var lastTouchUid: String? = null
+    @Volatile private var lastTouchAtMs: Long = 0L
+
+    /**
+     * Best-effort lastActiveAt sync; silently no-ops offline.
+     * Throttled to once per 6 hours per user so recompositions,
+     * screen switches, and online/offline flapping can never
+     * turn analytics into a retry storm. Never crashes the app.
+     */
     suspend fun touchLastActive(context: Context, session: AuthSession) {
-        runCatching {
+        val now = System.currentTimeMillis()
+        if (lastTouchUid == session.uid &&
+            now - lastTouchAtMs < 6 * 60 * 60 * 1000L
+        ) return
+        lastTouchUid = session.uid
+        lastTouchAtMs = now
+        try {
             val fresh = if (session.idToken.isBlank()) {
                 refreshSession(context, session)
             } else session
             withContext(Dispatchers.IO) {
                 writeProfile(context, fresh, includeCreatedAt = false)
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            // Analytics must never take the translator down.
         }
     }
 

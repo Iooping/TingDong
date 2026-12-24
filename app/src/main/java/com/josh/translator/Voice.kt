@@ -48,6 +48,7 @@ class Speaker(context: Context) {
 
     private var tts: TextToSpeech? = null
     private var ready = false
+    @Volatile private var shutdown = false
     private var pending: PendingUtterance? = null
 
     /** Called (main thread) when speech starts/stops. */
@@ -66,6 +67,7 @@ class Speaker(context: Context) {
     )
 
     fun speak(text: String, speechTag: String) {
+        shutdown = false
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         val utterance = PendingUtterance(
@@ -95,6 +97,13 @@ class Speaker(context: Context) {
 
     private fun onInit(status: Int) {
         mainHandler.post {
+            if (shutdown) {
+                // Screen was disposed while TTS initialized;
+                // don't resurrect callbacks into dead state.
+                runCatching { tts?.shutdown() }
+                tts = null
+                return@post
+            }
             if (status == TextToSpeech.SUCCESS) {
                 ready = true
                 runCatching {
@@ -195,6 +204,7 @@ class Speaker(context: Context) {
     }
 
     fun shutdown() {
+        shutdown = true
         pending = null
         runCatching { tts?.stop() }
         runCatching { tts?.shutdown() }
@@ -211,9 +221,25 @@ class Speaker(context: Context) {
     }
 }
 
-/** Speech-recognition wrapper. One session at a time; never throws. */
+/**
+ * Speech-recognition wrapper (English). One session at a time; never
+ * throws.
+ *
+ * v0.7.3 endpointing: Android's recognizer endpoints on its own
+ * shorter silence, so a TingDong session is a chain of recognizer
+ * segments. Each segment result is accumulated and recognition
+ * restarts while the speaker may only be pausing; the session
+ * finalizes only after an obvious stop
+ * ([ListeningPolicy.TRAILING_SILENCE_MS] with no loud frame and no
+ * partial change), on [stop], or at the
+ * [ListeningPolicy.MAX_LISTEN_MS] safety cap. A deadline timer
+ * enforces the trailing silence even while a restarted recognizer
+ * is still waiting for speech, so finishing is not delayed by the
+ * recognizer's own speech timeout.
+ */
 class SpeechListener(context: Context) {
     private val appContext: Context = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     enum class Mode { ON_DEVICE, STANDARD }
 
@@ -226,17 +252,73 @@ class SpeechListener(context: Context) {
     var onErrorMessage: ((String) -> Unit)? = null
     var onListeningChanged: ((Boolean) -> Unit)? = null
 
+    /** Live mic level 0f..1f while listening (v0.7.3 meter). */
+    var onLevel: ((Float) -> Unit)? = null
+
     private var recognizer: SpeechRecognizer? = null
     private var listening = false
+
+    // Session state (main thread only: recognizer callbacks and the
+    // deadline timer all run there).
+    private var generation = 0
+    private var tracker: EndpointTracker? = null
+    private var transcript = TranscriptAccumulator()
+    private var currentPartial = ""
+    private var speechTag = "en-US"
+    private var label = "English (en-US)"
+    private var manualStop = false
+    private var suppressed = false
+    private var busyRetries = 0
+    private var deadlineRunnable: Runnable? = null
 
     /**
      * Start listening in [speechTag] ("en-US" or "zh-TW").
      * Returns true if a session started; otherwise [onErrorMessage] fired.
      */
     fun start(speechTag: String): Boolean {
-        val label = speechLanguageLabel(speechTag)
+        cancelDeadline()
         destroyRecognizer()
+        generation++
+        this.speechTag = speechTag
+        label = speechLanguageLabel(speechTag)
+        tracker = EndpointTracker(System.currentTimeMillis())
+        transcript = TranscriptAccumulator()
+        currentPartial = ""
+        manualStop = false
+        suppressed = false
+        busyRetries = 0
+        val started = startSegment(generation)
+        if (started) {
+            setListening(true)
+            scheduleDeadline(generation)
+        }
+        return started
+    }
 
+    /** Stop now and deliver whatever was heard so far. */
+    fun stop() {
+        if (!listening) return
+        manualStop = true
+        finishSession(generation)
+    }
+
+    /** Cancel without delivering a result. */
+    fun cancel() {
+        suppressed = true
+        generation++
+        cancelDeadline()
+        destroyRecognizer()
+        setListening(false)
+        onLevel?.invoke(0f)
+    }
+
+    fun destroy() {
+        cancel()
+    }
+
+    /** Create a recognizer and start one segment. Main thread. */
+    private fun startSegment(session: Int): Boolean {
+        destroyRecognizer()
         val created: Pair<SpeechRecognizer, Mode>? = runCatching {
             when {
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
@@ -250,10 +332,14 @@ class SpeechListener(context: Context) {
         }.getOrNull()
 
         if (created == null) {
-            onErrorMessage?.invoke(
-                "Speech recognition is not available on this phone. " +
-                    "Enable the Google app / voice input, or type instead."
-            )
+            if (transcript.isEmpty() && currentPartial.isBlank()) {
+                onErrorMessage?.invoke(
+                    "Speech recognition is not available on this phone. " +
+                        "Enable the Google app / voice input, or type instead."
+                )
+            } else {
+                finishSession(session)
+            }
             return false
         }
 
@@ -261,10 +347,10 @@ class SpeechListener(context: Context) {
         recognizer = rec
         mode = recMode
 
-        runCatching { rec.setRecognitionListener(listener(label)) }
+        runCatching { rec.setRecognitionListener(listener(session)) }
             .onFailure {
-                onErrorMessage?.invoke("Microphone could not start. Please try again.")
                 destroyRecognizer()
+                onErrorMessage?.invoke("Microphone could not start. Please try again.")
                 return false
             }
 
@@ -278,36 +364,167 @@ class SpeechListener(context: Context) {
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
+            // Ask the recognizer itself to wait for an obvious stop
+            // and to allow long speech. Many recognizers ignore
+            // these; the segment chain above is the real guarantee.
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                ListeningPolicy.TRAILING_SILENCE_MS
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                ListeningPolicy.TRAILING_SILENCE_MS
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
+                ListeningPolicy.MAX_LISTEN_MS
+            )
         }
 
         return runCatching {
             rec.startListening(intent)
-            setListening(true)
             true
         }.getOrElse {
-            setListening(false)
-            onErrorMessage?.invoke(
-                "Microphone could not start (${it.javaClass.simpleName}). " +
-                    "Check the microphone permission and try again."
-            )
+            destroyRecognizer()
+            if (transcript.isEmpty() && currentPartial.isBlank()) {
+                onErrorMessage?.invoke(
+                    "Microphone could not start (${it.javaClass.simpleName}). " +
+                        "Check the microphone permission and try again."
+                )
+            } else {
+                finishSession(session)
+            }
             false
         }
     }
 
-    /** Stop and deliver whatever was heard so far as the final result. */
-    fun stop() {
-        runCatching { recognizer?.stopListening() }
+    /**
+     * A segment ended (result or recoverable error). Restart while
+     * the speaker may just be pausing; otherwise finalize.
+     */
+    private fun onSegmentEnded(session: Int, segment: String?, error: Int?) {
+        if (session != generation || suppressed || manualStop) return
+        destroyRecognizer()
+        if (!segment.isNullOrBlank()) {
+            transcript.addSegment(segment)
+            currentPartial = ""
+            onPartial?.invoke(transcript.joined())
+        }
+        val now = System.currentTimeMillis()
+        val activeTracker = tracker
+        when {
+            activeTracker == null -> finishSession(session)
+            activeTracker.shouldFinish(now) -> finishSession(session)
+            // Hard errors end the session; timeouts/no-match just
+            // mean this segment heard nothing, so keep waiting
+            // until our own silence policy says stop.
+            error != null && !isRecoverableSegmentError(error) ->
+                finishWithError(session, error)
+            else -> {
+                if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                    busyRetries++
+                    if (busyRetries > MAX_BUSY_RETRIES) {
+                        finishWithError(session, error)
+                        return
+                    }
+                }
+                // Brief pause so the old recognizer fully releases
+                // the mic before the next segment grabs it.
+                mainHandler.postDelayed(
+                    {
+                        if (session == generation && !suppressed && !manualStop) {
+                            if (startSegment(session)) {
+                                scheduleDeadline(session)
+                            } else {
+                                // startSegment already reported the
+                                // error or delivered the transcript.
+                                cancelDeadline()
+                                setListening(false)
+                                onLevel?.invoke(0f)
+                            }
+                        }
+                    },
+                    SEGMENT_RESTART_DELAY_MS
+                )
+                scheduleDeadline(session)
+            }
+        }
     }
 
-    /** Cancel without delivering a result. */
-    fun cancel() {
-        runCatching { recognizer?.cancel() }
-        setListening(false)
+    private fun isRecoverableSegmentError(error: Int): Boolean = when (error) {
+        SpeechRecognizer.ERROR_NO_MATCH,
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+        SpeechRecognizer.ERROR_CLIENT -> true
+        else -> false
     }
 
-    fun destroy() {
+    /** Deliver the accumulated transcript (or a friendly error). */
+    private fun finishSession(session: Int) {
+        if (session != generation) return
+        generation++ // stale callbacks/timers become no-ops
+        cancelDeadline()
         destroyRecognizer()
         setListening(false)
+        onLevel?.invoke(0f)
+        if (suppressed) return
+        if (currentPartial.isNotBlank()) {
+            transcript.addSegment(currentPartial)
+            currentPartial = ""
+        }
+        val heard = transcript.joined().trim()
+        if (heard.isBlank()) {
+            onErrorMessage?.invoke(
+                "I didn't catch that. Tap the mic and try again, " +
+                    "a bit closer to the phone."
+            )
+        } else {
+            onFinal?.invoke(heard)
+        }
+    }
+
+    private fun finishWithError(session: Int, error: Int) {
+        // Heard something already? Deliver it instead of failing
+        // the whole long utterance over a late segment error.
+        if (!transcript.isEmpty() || currentPartial.isNotBlank()) {
+            finishSession(session)
+            return
+        }
+        if (session != generation) return
+        generation++
+        cancelDeadline()
+        destroyRecognizer()
+        setListening(false)
+        onLevel?.invoke(0f)
+        if (!suppressed) onErrorMessage?.invoke(errorMessage(error, label))
+    }
+
+    /**
+     * Timer that finalizes at the endpointing deadline (trailing
+     * silence / initial silence / cap), rescheduled as speech
+     * activity pushes the deadline out.
+     */
+    private fun scheduleDeadline(session: Int) {
+        cancelDeadline()
+        val activeTracker = tracker ?: return
+        val delay = (activeTracker.finishDeadlineMs() -
+            System.currentTimeMillis()).coerceAtLeast(50L)
+        val runnable = Runnable {
+            if (session != generation || suppressed || manualStop) return@Runnable
+            val now = System.currentTimeMillis()
+            if (tracker?.shouldFinish(now) == true) {
+                finishSession(session)
+            } else {
+                scheduleDeadline(session)
+            }
+        }
+        deadlineRunnable = runnable
+        mainHandler.postDelayed(runnable, delay)
+    }
+
+    private fun cancelDeadline() {
+        deadlineRunnable?.let { mainHandler.removeCallbacks(it) }
+        deadlineRunnable = null
     }
 
     private fun destroyRecognizer() {
@@ -323,35 +540,51 @@ class SpeechListener(context: Context) {
         }
     }
 
-    private fun listener(label: String): RecognitionListener =
+    private fun listener(session: Int): RecognitionListener =
         object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) = setListening(true)
-            override fun onBeginningOfSpeech() = Unit
-            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onReadyForSpeech(params: Bundle?) {
+                if (session == generation) setListening(true)
+            }
+
+            override fun onBeginningOfSpeech() {
+                if (session != generation) return
+                tracker?.onSpeechActivity(System.currentTimeMillis())
+                scheduleDeadline(session)
+            }
+
+            override fun onRmsChanged(rmsdB: Float) {
+                if (session != generation) return
+                onLevel?.invoke(rmsDbToLevel(rmsdB))
+                if (rmsdB >= ListeningPolicy.SPEECH_RMS_DB_THRESHOLD) {
+                    tracker?.onSpeechActivity(System.currentTimeMillis())
+                    scheduleDeadline(session)
+                }
+            }
+
             override fun onBufferReceived(buffer: ByteArray?) = Unit
             override fun onEndOfSpeech() = Unit
 
             override fun onPartialResults(partialResults: Bundle?) {
+                if (session != generation) return
                 val text = firstResult(partialResults)
-                if (!text.isNullOrBlank()) onPartial?.invoke(text)
-            }
-
-            override fun onResults(results: Bundle?) {
-                setListening(false)
-                val text = firstResult(results)
-                if (text.isNullOrBlank()) {
-                    onErrorMessage?.invoke(
-                        "I didn't catch that. Tap the mic and try again, " +
-                            "a bit closer to the phone."
-                    )
-                } else {
-                    onFinal?.invoke(text)
+                if (!text.isNullOrBlank() && text != currentPartial) {
+                    currentPartial = text
+                    busyRetries = 0
+                    tracker?.onSpeechActivity(System.currentTimeMillis())
+                    scheduleDeadline(session)
+                    onPartial?.invoke(transcript.withPartial(text))
                 }
             }
 
+            override fun onResults(results: Bundle?) {
+                if (session != generation) return
+                busyRetries = 0
+                onSegmentEnded(session, firstResult(results), error = null)
+            }
+
             override fun onError(error: Int) {
-                setListening(false)
-                onErrorMessage?.invoke(errorMessage(error, label))
+                if (session != generation) return
+                onSegmentEnded(session, segment = null, error = error)
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
@@ -389,5 +622,10 @@ class SpeechListener(context: Context) {
         else ->
             "Voice input failed (error $error). Tap the mic to try again, " +
                 "or type instead."
+    }
+
+    private companion object {
+        const val SEGMENT_RESTART_DELAY_MS = 180L
+        const val MAX_BUSY_RETRIES = 5
     }
 }

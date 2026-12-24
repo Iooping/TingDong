@@ -30,8 +30,13 @@ and shows Chinese in the Traditional characters people in Taiwan read.
   phone), so speaking Mandarin into the mic works even on phones that
   offer no downloadable Mandarin offline speech pack — and in airplane
   mode. Your words appear as you talk, then translate and speak
-  automatically when you pause.
+  automatically when you stop.
 - **Listens in English** using the phone's on-device speech recognizer.
+- **Patient listening (v0.7.3):** brief mid-sentence pauses don't cut
+  you off — TingDong waits for an obvious stop (about 3 seconds of
+  silence) and supports longer speech, up to two minutes, in both
+  languages. A live elapsed clock and mic-level wave show it is still
+  hearing you, and tapping the mic stops anytime.
 - **Keeps input and output side by side** in a compact layout — no
   scrolling to see the translation — with a segmented direction switch,
   copy buttons, recent translations for the current session, example
@@ -45,10 +50,14 @@ and shows Chinese in the Traditional characters people in Taiwan read.
   the phone, there is no cloud translation fallback, and recent
   translations live only in memory for the current session. You can
   delete your account from inside the app.
+- **Crash diagnostics:** if the app ever crashes, a redacted crash log
+  (stack trace only, no translation text) is saved on the phone and can
+  be viewed or shared from your profile, so bugs get fixed from evidence
+  instead of guesses.
 
 ## Install
 
-TingDong is currently a **prototype** (v0.7), shared as a
+TingDong is currently a **prototype** (v0.7.3), shared as a
 **debug-signed APK** rather than through the Play Store. It runs on
 Android 8.0 (API 26) and newer; a real phone is recommended because the
 translation models are delivered through Google Play services.

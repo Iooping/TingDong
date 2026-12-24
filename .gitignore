@@ -25,3 +25,9 @@ build-scratch/
 
 # Caches
 .kotlin/
+
+# Firebase client config — kept out of public repo
+app/src/main/assets/firebase-config.json
+
+# Private owner-build flag — never commit
+app/src/main/assets/owner-build.json

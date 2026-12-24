@@ -10,6 +10,7 @@ import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
 
 enum class Direction(val label: String, val sourceLabel: String, val targetLabel: String) {
     EN_TO_ZH("English → Mandarin", "English", "Mandarin (Traditional)"),
@@ -31,8 +32,8 @@ enum class ModelStatus {
 }
 
 /**
- * Translation engine interface. This prototype ships one implementation:
- * ML Kit on-device translation.
+ * Engine interface so a future Bergamot/open engine can sit behind the same
+ * UI. This prototype ships one implementation: ML Kit on-device translation.
  *
  * No account, no cloud fallback, no analytics, and user text is never logged
  * or stored by this app.
@@ -52,7 +53,9 @@ class MlKitTranslationEngine(
     // so the UI can always open even if ML Kit / Play services is broken
     // on the device. getClient() runs on first actual use, inside the
     // caller's runCatching, and failures surface as status messages.
-    private val enToZh: Translator by lazy {
+    @Volatile private var closed = false
+
+    private val enToZhDelegate = lazy {
         Translation.getClient(
             TranslatorOptions.Builder()
                 .setSourceLanguage(TranslateLanguage.ENGLISH)
@@ -61,7 +64,7 @@ class MlKitTranslationEngine(
         )
     }
 
-    private val zhToEn: Translator by lazy {
+    private val zhToEnDelegate = lazy {
         Translation.getClient(
             TranslatorOptions.Builder()
                 .setSourceLanguage(TranslateLanguage.CHINESE)
@@ -70,10 +73,13 @@ class MlKitTranslationEngine(
         )
     }
 
+    private val enToZh: Translator get() = enToZhDelegate.value
+    private val zhToEn: Translator get() = zhToEnDelegate.value
+
     override suspend fun checkModelsDownloaded(): Boolean {
         val models = RemoteModelManager.getInstance()
             .getDownloadedModels(TranslateRemoteModel::class.java)
-            .awaitTask()
+            .awaitTask(30_000)
         val languages = models.map { it.language }.toSet()
         return TranslateLanguage.ENGLISH in languages &&
             TranslateLanguage.CHINESE in languages
@@ -86,31 +92,42 @@ class MlKitTranslationEngine(
         // ML Kit downloads the per-language models (~30 MB each). After this
         // completes, translation runs fully on-device, including in
         // airplane mode.
-        enToZh.downloadModelIfNeeded(conditions).awaitTask()
-        zhToEn.downloadModelIfNeeded(conditions).awaitTask()
+        enToZh.downloadModelIfNeeded(conditions).awaitTask(600_000)
+        zhToEn.downloadModelIfNeeded(conditions).awaitTask(600_000)
     }
 
     override suspend fun translate(text: String, direction: Direction): String {
         val trimmed = text.trim()
         require(trimmed.isNotEmpty()) { "Nothing to translate" }
+        check(!closed) { "Translation engine was closed; reopen the app." }
         return when (direction) {
             Direction.EN_TO_ZH -> {
-                val raw = enToZh.translate(trimmed).awaitTask()
+                val raw = enToZh.translate(trimmed).awaitTask(60_000)
                 // ML Kit only offers generic "zh"; convert to Traditional
                 // characters for readability in Taiwan.
                 scriptConverter.toTraditional(raw)
             }
-            Direction.ZH_TO_EN -> zhToEn.translate(trimmed).awaitTask()
+            Direction.ZH_TO_EN -> zhToEn.translate(trimmed).awaitTask(60_000)
         }
     }
 
     override fun close() {
-        runCatching { enToZh.close() }
-        runCatching { zhToEn.close() }
+        closed = true
+        // Only close translators that were actually created;
+        // touching the lazy delegates here would create ML Kit
+        // clients just to close them.
+        if (enToZhDelegate.isInitialized()) {
+            runCatching { enToZhDelegate.value.close() }
+        }
+        if (zhToEnDelegate.isInitialized()) {
+            runCatching { zhToEnDelegate.value.close() }
+        }
     }
 }
 
-private suspend fun <T> com.google.android.gms.tasks.Task<T>.awaitTask(): T =
+private suspend fun <T> com.google.android.gms.tasks.Task<T>.awaitTask(
+    timeoutMs: Long
+): T = withTimeout(timeoutMs) {
     suspendCancellableCoroutine { continuation ->
         addOnSuccessListener { result ->
             if (continuation.isActive) continuation.resume(result)
@@ -126,3 +143,4 @@ private suspend fun <T> com.google.android.gms.tasks.Task<T>.awaitTask(): T =
             }
         }
     }
+}

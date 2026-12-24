@@ -85,6 +85,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 // TingDong 聽懂 identity palette. Vars (not vals) so the dark theme can
@@ -148,6 +149,7 @@ private enum class VoiceAction(val label: String) {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLog.install(this)
         try {
             setContent {
                 val dark = isSystemInDarkTheme()
@@ -182,7 +184,7 @@ class MainActivity : ComponentActivity() {
             val fallback = android.widget.TextView(this).apply {
                 text = "TingDong 聽懂 could not start its main screen.\n\n" +
                     "${t.javaClass.simpleName}: ${t.message ?: "unknown error"}\n\n" +
-                    "Please screenshot this and send it to Muse."
+                    "Please screenshot this and send it to the developer."
                 textSize = 18f
                 setPadding(48, 48, 48, 48)
             }
@@ -201,7 +203,7 @@ class MainActivity : ComponentActivity() {
  */
 /**
  * v0.7 account gate: public build requires an account (Google or
- * email/password — guest mode removed ). A stored
+ * email/password — guest mode removed). A stored
  * session goes straight to the offline translator. If Firebase
  * config is missing/broken, AuthScreen shows a friendly setup/retry
  * screen — never a crash, never a silent guest entry. The owner
@@ -227,8 +229,11 @@ private fun AppRoot() {
     var showAccount by remember { mutableStateOf(false) }
 
     // Best-effort lastActiveAt sync when online; no-op offline.
+    // Throttled inside the client; never crash for analytics.
     LaunchedEffect(session?.uid) {
-        session?.let { FirebaseAuthClient.touchLastActive(context, it) }
+        session?.let {
+            runCatching { FirebaseAuthClient.touchLastActive(context, it) }
+        }
     }
 
     val owner = remember {
@@ -309,6 +314,10 @@ private fun TranslatorScreen(
     }
     var listening by remember { mutableStateOf(false) }
     var listeningNote by remember { mutableStateOf("") }
+    // v0.7.3: live mic level + elapsed time while listening, so a
+    // long utterance visibly keeps hearing instead of cutting off.
+    var listeningLevel by remember { mutableStateOf(0f) }
+    var listeningElapsedSec by remember { mutableStateOf(0L) }
     var speakingOutput by remember { mutableStateOf(false) }
     var voiceMessage by remember { mutableStateOf<String?>(null) }
     var voiceAction by remember { mutableStateOf<VoiceAction?>(null) }
@@ -328,11 +337,30 @@ private fun TranslatorScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            // v0.7.1: navigating to Profile disposes this screen.
+            // Detach callbacks first so late TTS/recognizer events
+            // can't touch disposed state, and never close ML Kit
+            // while a translation may still be in flight natively
+            // (closing under an in-flight call can crash the
+            // process minutes later). Leaking one engine on a
+            // busy dispose is safer than a native crash.
+            speaker.onSpeakingChanged = null
+            speaker.onError = null
+            speechListener.onPartial = null
+            speechListener.onFinal = null
+            speechListener.onErrorMessage = null
+            speechListener.onListeningChanged = null
+            speechListener.onLevel = null
+            mandarinListener.onPartial = null
+            mandarinListener.onFinal = null
+            mandarinListener.onErrorMessage = null
+            mandarinListener.onListeningChanged = null
+            mandarinListener.onLevel = null
             runCatching { speaker.shutdown() }
             runCatching { speechListener.destroy() }
             runCatching { mandarinListener.destroy() }
             runCatching { packDownloadJob?.cancel() }
-            runCatching { engine?.close() }
+            if (!busy) runCatching { engine?.close() }
         }
     }
 
@@ -374,8 +402,12 @@ private fun TranslatorScreen(
         }
         speechListener.onListeningChanged = { isListening ->
             listening = isListening
-            if (!isListening) listeningNote = ""
+            if (!isListening) {
+                listeningNote = ""
+                listeningLevel = 0f
+            }
         }
+        speechListener.onLevel = { level -> listeningLevel = level }
         speechListener.onPartial = { partial -> input = partial }
         speechListener.onErrorMessage = { message ->
             val action = when {
@@ -390,13 +422,34 @@ private fun TranslatorScreen(
         }
         mandarinListener.onListeningChanged = { isListening ->
             listening = isListening
-            if (!isListening) listeningNote = ""
+            if (!isListening) {
+                listeningNote = ""
+                listeningLevel = 0f
+            }
         }
+        mandarinListener.onLevel = { level -> listeningLevel = level }
         mandarinListener.onPartial = { partial -> input = partial }
         mandarinListener.onErrorMessage = { message ->
             showVoiceError(message, null)
         }
         // onFinal is set below, once translate() exists.
+    }
+
+    // Elapsed listening clock (v0.7.3): long speech shows 0:07,
+    // 0:23, … so the speaker knows TingDong is still hearing.
+    LaunchedEffect(listening) {
+        if (listening) {
+            listeningElapsedSec = 0L
+            val startedAt = System.currentTimeMillis()
+            while (true) {
+                delay(250)
+                listeningElapsedSec =
+                    (System.currentTimeMillis() - startedAt) / 1000
+            }
+        } else {
+            listeningElapsedSec = 0L
+            listeningLevel = 0f
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -476,7 +529,7 @@ private fun TranslatorScreen(
                 history.add(0, HistoryItem(dir, text, result))
                 while (history.size > 5) history.removeAt(history.lastIndex)
                 // Demo done: examples retire after the first success
-                // (unless the user deliberately reopened them from the footer).
+                // (unless deliberately reopened from the footer).
                 if (showExamples && !examplesReopenedManually) {
                     dismissExamples(persist = true)
                 }
@@ -527,7 +580,9 @@ private fun TranslatorScreen(
             }
             if (mandarinListener.start()) {
                 listeningNote =
-                    "Listening offline in Mandarin… speak now, tap mic to stop."
+                    "Listening offline in Mandarin… speak as long as you " +
+                        "need; pause briefly and I keep listening. " +
+                        "Tap mic to stop."
             }
             return
         }
@@ -536,10 +591,14 @@ private fun TranslatorScreen(
         if (started) {
             listeningNote = when (speechListener.mode) {
                 SpeechListener.Mode.ON_DEVICE ->
-                    "Listening offline in ${direction.sourceLabel}… speak now, tap mic to stop."
+                    "Listening offline in ${direction.sourceLabel}… speak " +
+                        "as long as you need; pause briefly and I keep " +
+                        "listening. Tap mic to stop."
                 else ->
-                    "Listening in ${direction.sourceLabel}… speak now, tap mic to stop. " +
-                        "(This phone's recognizer may use internet or need a language pack.)"
+                    "Listening in ${direction.sourceLabel}… speak as long " +
+                        "as you need; pause briefly and I keep listening. " +
+                        "Tap mic to stop. (This phone's recognizer may " +
+                        "use internet or need a language pack.)"
             }
         }
     }
@@ -970,10 +1029,11 @@ private fun TranslatorScreen(
                 if (listening && listeningNote.isNotBlank()) {
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        ListeningWave()
+                        ListeningWave(listeningLevel)
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            listeningNote,
+                            "${formatElapsed(listeningElapsedSec)} · " +
+                                listeningNote,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             color = ListenRed
@@ -1396,24 +1456,36 @@ private fun DirectionButton(
     }
 }
 
-/** Animated sound-wave bars shown while the mic is listening. */
+/**
+ * Sound-wave bars shown while the mic is listening. Bar height
+ * follows the live mic [level] (0f..1f, v0.7.3) on top of a gentle
+ * idle animation, so the speaker can see TingDong still hears them
+ * through pauses.
+ */
 @Composable
-private fun ListeningWave() {
+private fun ListeningWave(level: Float = 0f) {
     val transition = rememberInfiniteTransition(label = "wave")
     Row(
         horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        listOf(0, 120, 240, 120, 0).forEach { delayMs ->
-            val h by transition.animateFloat(
+        listOf(0, 120, 240, 120, 0).forEachIndexed { index, delayMs ->
+            val idle by transition.animateFloat(
                 initialValue = 6f,
-                targetValue = 20f,
+                targetValue = 12f,
                 animationSpec = infiniteRepeatable(
                     tween(420, delayMillis = delayMs),
                     RepeatMode.Reverse
                 ),
                 label = "waveBar"
             )
+            // Center bars react most to the live level.
+            val weight = when (index) {
+                2 -> 1f
+                1, 3 -> 0.75f
+                else -> 0.5f
+            }
+            val h = idle + level.coerceIn(0f, 1f) * 16f * weight
             Box(
                 modifier = Modifier
                     .width(4.dp)

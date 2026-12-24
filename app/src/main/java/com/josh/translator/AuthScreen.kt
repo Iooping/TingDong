@@ -54,7 +54,7 @@ import kotlinx.coroutines.launch
 /**
  * TingDong account screens (v0.7): an account is required in the
  * public build (the guest path was removed so every user is a known
- * users) — Google sign-in or email/password. Sign-in needs
+ * customer) — Google sign-in or email/password. Sign-in needs
  * internet once; the session then persists offline and translation
  * itself never needs the network. The owner build bypasses this
  * screen entirely.
@@ -520,6 +520,7 @@ internal fun ProfileScreen(
         ) {
             Text("Sign out")
         }
+        CrashLogSection()
         if (!confirmingDelete) {
             TextButton(onClick = { confirmingDelete = true }) {
                 Text("Delete my account", color = ListenRed, fontSize = 13.sp)
@@ -603,7 +604,7 @@ internal fun ProfileScreen(
     }
 }
 
-/** Owner build profile (Josh only): admin identity, no account. */
+/** Owner build profile: admin identity, no account. */
 @Composable
 internal fun OwnerProfileScreen(onBack: () -> Unit) {
     Column(
@@ -644,6 +645,77 @@ internal fun OwnerProfileScreen(onBack: () -> Unit) {
             colors = ButtonDefaults.buttonColors(containerColor = Blue)
         ) {
             Text("Back to translator", fontSize = 16.sp)
+        }
+        CrashLogSection()
+    }
+}
+
+/**
+ * v0.7.1 diagnostics: shows the last crash log (if any) with
+ * share/clear, so a delayed crash can be shared for diagnosis instead
+ * of guessed at. Contains stack trace only, no private text.
+ */
+@Composable
+internal fun CrashLogSection() {
+    val context = LocalContext.current
+    var log by remember { mutableStateOf(CrashLog.read(context)) }
+    var expanded by remember { mutableStateOf(false) }
+    val current = log ?: return
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = WarmCard),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                "Last crash log saved",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = Ink
+            )
+            Text(
+                current.lineSequence().take(4).joinToString("\n"),
+                fontSize = 11.sp,
+                color = Muted
+            )
+            if (expanded) {
+                Text(current, fontSize = 10.sp, color = Ink)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { expanded = !expanded }) {
+                    Text(if (expanded) "Hide" else "View crash log")
+                }
+                OutlinedButton(onClick = {
+                    runCatching {
+                        val send = android.content.Intent(
+                            android.content.Intent.ACTION_SEND
+                        ).apply {
+                            type = "text/plain"
+                            putExtra(
+                                android.content.Intent.EXTRA_SUBJECT,
+                                "TingDong crash log"
+                            )
+                            putExtra(android.content.Intent.EXTRA_TEXT, current)
+                        }
+                        context.startActivity(
+                            android.content.Intent.createChooser(
+                                send, "Share crash log"
+                            )
+                        )
+                    }
+                }) {
+                    Text("Share crash log")
+                }
+                TextButton(onClick = {
+                    CrashLog.clear(context)
+                    log = null
+                }) {
+                    Text("Clear", color = ListenRed)
+                }
+            }
         }
     }
 }

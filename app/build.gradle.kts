@@ -12,8 +12,8 @@ android {
         applicationId = "com.josh.translator"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.7-prototype"
+        versionCode = 13
+        versionName = "0.7.3-prototype"
     }
 
     buildTypes {
@@ -57,13 +57,19 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
+    // v0.7.2: foundation-android 1.7.6 (BOM 2024.12.01) declares
+    // emoji2 1.3.0; appcompat/ui-text POMs pull 1.2.0, which lacks
+    // EmojiCompat.getEmojiStart/getEmojiEnd -> NoSuchMethodError on
+    // text-field backspace. Pin the declared version explicitly.
+    implementation("androidx.emoji2:emoji2:1.3.0")
+    implementation("androidx.emoji2:emoji2-views-helper:1.3.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     // On-device translation. Models are downloaded by ML Kit on first use
     // (~30 MB per language) and then work offline.
     implementation("com.google.mlkit:translate:17.0.3")
 
-    // App-owned offline Mandarin speech recognition (v0.4). the target phone
+    // App-owned offline Mandarin speech recognition (v0.4). some phones
     // offers no zh-TW offline speech pack, so the app downloads the Vosk
     // small Chinese model once (42 MB, SHA-256 verified) into app-private
     // storage and recognizes Mandarin on-device. English listening keeps
